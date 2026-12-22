@@ -898,6 +898,7 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 	RseNode* specialRse = nullptr;
 
 	bool innerSubStream = false;
+	StreamList joinedStreams;
 
 	for (auto node : rse->rse_relations)
 	{
@@ -917,6 +918,15 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 
 		node->computeRseStreams(bedStreams);
 		node->computeDbKeyStreams(keyStreams);
+
+		// If this source was an inner part of an outer join before its conversion,
+		// it may be better to join it with the outer part right now
+
+		if (isInnerJoin() && node->outerSources &&
+			generateDependentJoin(node, rivers, joinedStreams))
+		{
+			continue;
+		}
 
 		// Compile the node
 		rsb = node->compile(tdbb, this, innerSubStream);
@@ -1031,10 +1041,15 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 				;
 		}
 
-		if (compileStreams.hasData())
+		StreamList joinStreams;
+		for (const auto stream : compileStreams)
 		{
-			StreamList joinStreams(compileStreams);
+			if (!joinedStreams.exist(stream))
+				joinStreams.add(stream);
+		}
 
+		if (joinStreams.hasData())
+		{
 			if (isInnerJoin())
 			{
 				fb_assert(joinStreams.getCount() != 1 || csb->csb_rpt[joinStreams[0]].csb_relation);
@@ -1239,6 +1254,350 @@ double Optimizer::getDependentSelectivity()
 	}
 
 	return selectivity;
+}
+
+
+//
+// Estimate the cost and cardinality of the RSE without compiling it, given the conjuncts delivered
+// from its parent. Streams being active outside the RSE are considered available for index lookups.
+// Returns false if the parent conjuncts cannot be delivered or if an explicit plan is specified.
+//
+
+bool Optimizer::estimate(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
+						 const BoolExprNodeStack& parentStack,
+						 double& cost, double& cardinality)
+{
+	if (rse->rse_first || rse->rse_skip || rse->rse_plan || rse->isFullJoin() || rse->isSpecialJoin())
+		return false;
+
+	Optimizer opt(tdbb, csb, rse, false);
+	opt.firstRows = false;
+
+	std::function<void(BoolExprNode*)> addConjuncts = [&](BoolExprNode* boolean)
+	{
+		const auto binaryNode = nodeAs<BinaryBoolNode>(boolean);
+
+		if (binaryNode && binaryNode->blrOp == blr_and)
+		{
+			addConjuncts(binaryNode->arg1);
+			addConjuncts(binaryNode->arg2);
+		}
+		else if (boolean)
+			opt.conjuncts.add({boolean, 0});
+	};
+
+	addConjuncts(rse->rse_boolean);
+	opt.baseConjuncts = opt.baseParentConjuncts = opt.conjuncts.getCount();
+
+	StreamList rseStreams;
+	rse->computeRseStreams(rseStreams);
+
+	for (BoolExprNodeStack::const_iterator iter(parentStack); iter.hasData(); ++iter)
+	{
+		const auto boolean = iter.object();
+
+		if (rse->isLeftJoin() && boolean->possiblyUnknown())
+			continue;
+
+		// Selectivity of a range depending on other streams is just a guess,
+		// so rely only on equalities among the join conditions
+
+		SortedStreamList streams;
+		boolean->collectStreams(streams);
+
+		bool external = false;
+		for (const auto stream : streams)
+			external = external || !rseStreams.exist(stream);
+
+		if (!external || opt.checkEquiJoin(boolean))
+			opt.conjuncts.add({boolean, 0});
+	}
+
+	opt.baseMissingConjuncts = opt.conjuncts.getCount();
+
+	return opt.estimate(cost, cardinality);
+}
+
+bool Optimizer::estimate(double& cost, double& cardinality)
+{
+	StreamList rseStreams, plainStreams, complexStreams;
+	rse->computeRseStreams(rseStreams);
+
+	StreamStateHolder stateHolder(csb, rseStreams);
+	stateHolder.deactivate();
+
+	cost = 0;
+	cardinality = MINIMUM_CARDINALITY;
+
+	for (auto node : rse->rse_relations)
+	{
+		const bool outerFlag = isLeftJoin() && node == rse->rse_relations[0];
+		double nodeCost, nodeCardinality;
+
+		if (nodeIs<RelationSourceNode>(node))
+		{
+			const auto stream = node->getStream();
+
+			if (csb->csb_rpt[stream].csb_plan)
+				return false;
+
+			compileRelation(stream);
+
+			if (isInnerJoin())
+			{
+				plainStreams.add(stream);
+				continue;
+			}
+
+			csb->csb_rpt[stream].activate();
+
+			Retrieval retrieval(tdbb, this, stream, outerFlag, !outerFlag, nullptr, true);
+			const auto candidate = retrieval.getInversion();
+
+			nodeCost = candidate->cost;
+			nodeCardinality = candidate->unique ? MINIMUM_CARDINALITY :
+				csb->csb_rpt[stream].csb_cardinality * candidate->selectivity;
+		}
+		else
+		{
+			// Procedures at the inner side of the left join are executed for every outer row anyway,
+			// so just the number of outer rows matters
+
+			if (isLeftJoin() && !outerFlag && nodeIs<ProcedureSourceNode>(node))
+				nodeCost = nodeCardinality = DEFAULT_CARDINALITY;
+			else if (!node->estimate(tdbb, this, !outerFlag, nodeCost, nodeCardinality))
+				return false;
+
+			node->computeRseStreams(complexStreams);
+		}
+
+		// Inner side of the left join is evaluated for every outer row, using the outer streams.
+		// Complex sources of the inner join are normally independent and evaluated once.
+
+		if (isLeftJoin())
+		{
+			for (const auto stream : complexStreams)
+				csb->csb_rpt[stream].activate();
+		}
+
+		cost += isLeftJoin() ? nodeCost * cardinality : nodeCost;
+		cardinality *= MAX(nodeCardinality, MINIMUM_CARDINALITY);
+	}
+
+	for (const auto stream : complexStreams)
+		csb->csb_rpt[stream].activate();
+
+	estimateInnerJoin(plainStreams, cost, cardinality);
+
+	if (rse->rse_projection)
+		cardinality = MAX(cardinality * DEFAULT_SELECTIVITY, MINIMUM_CARDINALITY);
+
+	return true;
+}
+
+
+//
+// Add an inner join between the given plain streams to the current cost and cardinality
+//
+
+void Optimizer::estimateInnerJoin(const StreamList& streams, double& cost, double& cardinality)
+{
+	if (streams.isEmpty())
+		return;
+
+	InnerJoin innerJoin(tdbb, this, streams, nullptr, false);
+
+	while (innerJoin.findJoinOrder())
+	{
+		cost += innerJoin.getCost() * cardinality;
+		cardinality *= innerJoin.getCardinality();
+	}
+}
+
+
+//
+// A join source that is not a plain relation is compiled separately from other streams of the inner
+// join. While being an inner part of an outer join, its retrieval is able to use the join conditions.
+// After the conversion into an inner join this is not possible and the source is going to be
+// evaluated completely, even if just a few rows are to be joined.
+//
+// Estimate both options. If the former one is cheaper, then join the source with its original
+// outer part and replace the affected rivers with the resulting one.
+//
+
+bool Optimizer::generateDependentJoin(RecordSourceNode* node, RiverList& rivers, StreamList& joinedStreams)
+{
+	// Sources being dependent on their own (e.g. lateral) are out of our interest
+
+	double cost, cardinality;
+	if (rse->rse_plan ||
+		!node->computable(csb, INVALID_STREAM, false) ||
+		!node->estimate(tdbb, this, true, cost, cardinality))
+	{
+		return false;
+	}
+
+	// Collect the outer streams and rivers
+
+	FB_SIZE_T position = 0;
+	while (rse->rse_relations[position] != node)
+		position++;
+
+	StreamList streams;
+	RiverList outerRivers;
+	double outerCardinality = MINIMUM_CARDINALITY;
+
+	for (FB_SIZE_T i = position - node->outerSources; i < position; i++)
+	{
+		RecordSourceNode* const outerNode = rse->rse_relations[i];
+
+		StreamList nodeStreams;
+		outerNode->computeRseStreams(nodeStreams);
+
+		for (const auto river : rivers)
+		{
+			if (river->getStreams().exist(nodeStreams.front()) && !outerRivers.exist(river))
+			{
+				outerRivers.add(river);
+
+				// Record sources may underestimate their cardinality, e.g. for aggregates.
+				// Use our own estimation too, unless it's a join of multiple sources.
+
+				double riverCardinality = river->getRecordSource()->getCardinality();
+				double nodeCost, nodeCardinality;
+
+				if (river->getStreams().getCount() == nodeStreams.getCount() &&
+					outerNode->estimate(tdbb, this, true, nodeCost, nodeCardinality))
+				{
+					riverCardinality = MAX(riverCardinality, nodeCardinality);
+				}
+
+				outerCardinality *= MAX(riverCardinality, MINIMUM_CARDINALITY);
+			}
+		}
+
+		if (nodeIs<RelationSourceNode>(outerNode) && !joinedStreams.exist(nodeStreams.front()))
+			streams.add(nodeStreams.front());
+	}
+
+	// Dependent sources of the outer part (if any) are joined later
+
+	if (streams.isEmpty() && outerRivers.isEmpty())
+		return false;
+
+	if (!isDependentJoinPreferred(node, cost, cardinality, streams, outerRivers, outerCardinality))
+		return false;
+
+	for (const auto river : outerRivers)
+		rivers.findAndRemove(river);
+
+	joinedStreams.join(streams);
+
+	// Join the outer part
+
+	for (const auto river : outerRivers)
+		river->activate(csb);
+
+	while (generateEquiJoin(outerRivers, INNER_JOIN))
+		;
+
+	if (joinDependentStreams(streams, outerRivers, nullptr))
+		outerRivers.add(FB_NEW_POOL(getPool()) CrossJoin(this, outerRivers, INNER_JOIN));
+
+	generateInnerJoin(streams, outerRivers, nullptr, nullptr);
+
+	for (const auto river : outerRivers)
+		river->activate(csb);
+
+	while (generateEquiJoin(outerRivers, INNER_JOIN))
+		;
+
+	const auto outerRiver = FB_NEW_POOL(getPool()) CrossJoin(this, outerRivers, INNER_JOIN);
+	outerRiver->activate(csb);
+
+	// Compile the inner part, now it can use the join conditions
+
+	auto rsb = node->compile(tdbb, this, true);
+	outerRiver->deactivate(csb);
+
+	StreamList localStreams;
+	rsb->findUsedStreams(localStreams);
+
+	auto iter = getConjuncts();
+	rsb = applyLocalBoolean(rsb, localStreams, iter);
+
+	outerRivers.add(outerRiver);
+	outerRivers.add(FB_NEW_POOL(getPool()) River(csb, rsb, node, localStreams));
+
+	const auto river = FB_NEW_POOL(getPool()) CrossJoin(this, outerRivers, INNER_JOIN);
+	river->deactivate(csb);
+
+	rivers.add(river);
+	outerStreams.join(localStreams);
+
+	return true;
+}
+
+bool Optimizer::isDependentJoinPreferred(RecordSourceNode* node, double cost, double cardinality,
+										 const StreamList& streams, const RiverList& rivers,
+										 double outerCardinality)
+{
+	AutoSetRestore<bool> autoFirstRows(&firstRows, false);
+
+	StreamStateHolder riversHolder(csb, rivers);
+	riversHolder.activate();
+
+	// Estimate a single evaluation of the inner part, given the outer part being available
+
+	double lookupCost, lookupCardinality;
+	{ // scope
+		StreamStateHolder streamsHolder(csb, streams);
+		streamsHolder.activate();
+
+		if (!node->estimate(tdbb, this, true, lookupCost, lookupCardinality))
+			return false;
+	}
+
+	// Compare the inner part being evaluated for every outer row with the one being evaluated once
+	// and then hashed. Costs are approximate, so require a clear benefit.
+
+	const auto isPreferred = [&](double outerCost, double independentCost)
+	{
+		return (outerCost + outerCardinality * lookupCost) * 1.5 < independentCost;
+	};
+
+	const auto getHashCost = [&](double outerCost)
+	{
+		return outerCost + cost + (outerCardinality + cardinality) * COST_FACTOR_HASHING;
+	};
+
+	// The bigger the outer part is, the less the benefit is. So if it's already missing for the rivers
+	// alone, then there's no need to look for the best join order of the outer streams.
+
+	double outerCost = 0;
+	if (!isPreferred(outerCost, getHashCost(outerCost)))
+		return false;
+
+	estimateInnerJoin(streams, outerCost, outerCardinality);
+
+	if (!isPreferred(outerCost, getHashCost(outerCost)))
+		return false;
+
+	if (streams.isEmpty())
+		return true;
+
+	// The inner part being evaluated once may be also followed by index lookups into the outer part
+
+	StreamList nodeStreams;
+	node->computeRseStreams(nodeStreams);
+
+	StreamStateHolder nodeHolder(csb, nodeStreams);
+	nodeHolder.activate();
+
+	double loopCost = cost, loopCardinality = cardinality;
+	estimateInnerJoin(streams, loopCost, loopCardinality);
+
+	return isPreferred(outerCost, loopCost);
 }
 
 
