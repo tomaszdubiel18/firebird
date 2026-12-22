@@ -1235,6 +1235,14 @@ public:
 
 	virtual RecordSource* compile(thread_db* tdbb, Optimizer* opt, bool innerSubStream) = 0;
 
+	// Estimate the cost and cardinality of the source without compiling it.
+	// Returns false if join conditions cannot be delivered into this source.
+	virtual bool estimate(thread_db* /*tdbb*/, Optimizer* /*opt*/, bool /*innerSubStream*/,
+		double& /*cost*/, double& /*cardinality*/)
+	{
+		return false;
+	}
+
 public:
 	dsql_ctx* dsqlContext;
 
@@ -1243,6 +1251,8 @@ protected:
 
 public:
 	USHORT dsqlFlags;
+	USHORT outerSources = 0;	// number of preceding sources this one was outer joined to
+								// before the outer join was converted into an inner one
 };
 
 
