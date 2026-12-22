@@ -1870,6 +1870,25 @@ RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool
 	return rsb;
 }
 
+bool AggregateSourceNode::estimate(thread_db* tdbb, Optimizer* opt, bool /*innerSubStream*/,
+	double& cost, double& cardinality)
+{
+	// Nothing can be delivered below an aggregate without GROUP BY
+	if (!group)
+		return false;
+
+	BoolExprNodeStack parentStack, deliverStack;
+	for (auto iter = opt->getConjuncts(); iter.hasData(); ++iter)
+		parentStack.push(*iter);
+	genDeliverUnmapped(opt->getCompilerScratch(), parentStack, deliverStack, map, stream);
+
+	if (!Optimizer::estimate(tdbb, opt->getCompilerScratch(), rse, deliverStack, cost, cardinality))
+		return false;
+
+	cardinality = MAX(cardinality * DEFAULT_SELECTIVITY, MINIMUM_CARDINALITY);
+	return true;
+}
+
 bool AggregateSourceNode::computable(CompilerScratch* csb, StreamType stream,
 	bool allowOnlyCurrentStream, ValueExprNode* /*value*/)
 {
@@ -2216,6 +2235,37 @@ RecordSource* UnionSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool /*i
 
 	return FB_NEW_POOL(*tdbb->getDefaultPool()) Union(csb, stream, clauses.getCount(), rsbs.begin(),
 		maps.begin(), keyStreams);
+}
+
+bool UnionSourceNode::estimate(thread_db* tdbb, Optimizer* opt, bool /*innerSubStream*/,
+	double& cost, double& cardinality)
+{
+	if (recursive)
+		return false;
+
+	BoolExprNodeStack parentStack;
+	for (auto iter = opt->getConjuncts(); iter.hasData(); ++iter)
+		parentStack.push(*iter);
+
+	cost = cardinality = 0;
+
+	for (FB_SIZE_T i = 0; i < clauses.getCount(); i++)
+	{
+		BoolExprNodeStack deliverStack;
+		genDeliverUnmapped(opt->getCompilerScratch(), parentStack, deliverStack, maps[i], stream);
+
+		double clauseCost, clauseCardinality;
+		if (!Optimizer::estimate(tdbb, opt->getCompilerScratch(), clauses[i], deliverStack,
+				clauseCost, clauseCardinality))
+		{
+			return false;
+		}
+
+		cost += clauseCost;
+		cardinality += clauseCardinality;
+	}
+
+	return true;
 }
 
 // Identify all of the streams for which a dbkey may need to be carried through a sort.
@@ -3115,8 +3165,7 @@ RseNode* RseNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 		csb->csb_inner_booleans.push(rse_boolean);
 
 	// zip thru RseNode expanding views and inner joins
-	for (auto sub : rse_relations)
-		processSource(tdbb, csb, this, sub, &boolean, stack);
+	processSources(tdbb, csb, this, &boolean, stack);
 
 	if (isInnerJoin())
 		csb->csb_inner_booleans.pop();
@@ -3241,7 +3290,10 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 					rse_jointype = blr_left;
 				}
 				else
+				{
 					rse_jointype = blr_inner;
+					flags |= FLAG_CONVERTED_JOIN;
+				}
 
 				break;
 			}
@@ -3261,8 +3313,7 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		!rse_sorted && !rse_projection &&
 		!rse_first && !rse_skip && !rse_plan)
 	{
-		for (auto sub : rse_relations)
-			processSource(tdbb, csb, rse, sub, boolean, stack);
+		processSources(tdbb, csb, rse, boolean, stack);
 
 		// fold in the boolean for this inner join with the one for the parent
 
@@ -3288,6 +3339,29 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 
 	pass1(tdbb, csb);
 	stack.push(this);
+}
+
+// Process sources of this RseNode, expanding them into the given (this or parent) RseNode.
+// If this is an outer join converted into an inner one, then remember the original relationship
+// for the sources that belonged to its inner side, see Optimizer::generateDependentJoin().
+void RseNode::processSources(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
+	BoolExprNode** boolean, RecordSourceNodeStack& stack)
+{
+	const auto orgCount = stack.getCount();
+	auto innerPosition = orgCount;
+
+	for (auto sub : rse_relations)
+	{
+		innerPosition = stack.getCount();
+		processSource(tdbb, csb, rse, sub, boolean, stack);
+	}
+
+	if (flags & FLAG_CONVERTED_JOIN)
+	{
+		auto position = stack.getCount();
+		for (RecordSourceNodeStack::iterator iter(stack); position > innerPosition; ++iter)
+			iter.object()->outerSources = --position - orgCount;
+	}
 }
 
 // Perform the first half of record selection expression compilation.
@@ -3389,6 +3463,24 @@ RecordSource* RseNode::compile(thread_db* tdbb, Optimizer* opt, bool innerSubStr
 	}
 
 	return opt->compile(this, &conjunctStack);
+}
+
+bool RseNode::estimate(thread_db* tdbb, Optimizer* opt, bool innerSubStream,
+	double& cost, double& cardinality)
+{
+	StreamList rseStreams;
+	computeRseStreams(rseStreams);
+
+	// Only parent conjuncts can be pushed to the outer stream, see compile()
+
+	BoolExprNodeStack conjunctStack;
+	for (auto iter = opt->getConjuncts(opt->isLeftJoin() && !innerSubStream); iter.hasData(); ++iter)
+	{
+		if (iter->containsAnyStream(rseStreams))
+			conjunctStack.push(iter);
+	}
+
+	return Optimizer::estimate(tdbb, opt->getCompilerScratch(), this, conjunctStack, cost, cardinality);
 }
 
 RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
