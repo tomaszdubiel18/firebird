@@ -573,6 +573,8 @@ public:
 		StreamType currentStream, SortedStreamList* streamList);
 
 	virtual RecordSource* compile(thread_db* tdbb, Optimizer* opt, bool innerSubStream);
+	virtual bool estimate(thread_db* tdbb, Optimizer* opt, bool innerSubStream,
+		double& cost, double& cardinality);
 
 private:
 	void genMap(DsqlCompilerScratch* dsqlScratch, UCHAR blrVerb, dsql_map* map);
@@ -636,6 +638,8 @@ public:
 		StreamType currentStream, SortedStreamList* streamList);
 
 	virtual RecordSource* compile(thread_db* tdbb, Optimizer* opt, bool innerSubStream);
+	virtual bool estimate(thread_db* tdbb, Optimizer* opt, bool innerSubStream,
+		double& cost, double& cardinality);
 
 public:
 	RecSourceListNode* dsqlClauses;
@@ -732,7 +736,8 @@ public:
 		FLAG_LATERAL			= 0x20,	// lateral derived table
 		FLAG_SKIP_LOCKED		= 0x40,	// skip locked
 		FLAG_SUB_QUERY			= 0x80,	// sub-query
-		FLAG_SPECIAL_JOIN		= 0x100	// special join (semi/anti)
+		FLAG_SPECIAL_JOIN		= 0x100,	// special join (semi/anti)
+		FLAG_CONVERTED_JOIN		= 0x200		// outer join converted into an inner one
 	};
 
 	bool isInvariant() const
@@ -885,11 +890,15 @@ public:
 	virtual void collectStreams(SortedStreamList& streamList) const;
 
 	virtual RecordSource* compile(thread_db* tdbb, Optimizer* opt, bool innerSubStream);
+	virtual bool estimate(thread_db* tdbb, Optimizer* opt, bool innerSubStream,
+		double& cost, double& cardinality);
 
 private:
 	void planCheck(const CompilerScratch* csb) const;
 	static void planSet(CompilerScratch* csb, PlanNode* plan);
 	RseNode* processPossibleJoins(thread_db* tdbb, CompilerScratch* csb);
+	void processSources(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
+		BoolExprNode** boolean, RecordSourceNodeStack& stack);
 
 public:
 	NestConst<ValueExprNode> dsqlFirst;
