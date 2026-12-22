@@ -313,6 +313,8 @@ bool InnerJoin::findJoinOrder()
 					bestStreams.front().number = innerStream->number;
 					bestCount = 1;
 					bestCost = innerStream->baseCost;
+					bestCardinality = innerStream->baseUnique ? MINIMUM_CARDINALITY :
+						csb->csb_rpt[innerStream->number].csb_cardinality * innerStream->baseSelectivity;
 				}
 			}
 		}
@@ -394,6 +396,7 @@ void InnerJoin::findBestOrder(unsigned position,
 	{
 		bestCount = position;
 		bestCost = newCost;
+		bestCardinality = newCardinality;
 		bestStreams.assign(joinedStreams.begin(), position);
 	}
 
