@@ -459,6 +459,9 @@ public:
 
 	double getDependentSelectivity();
 
+	static bool estimate(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
+		const BoolExprNodeStack& parentStack, double& cost, double& cardinality);
+
 	bool deliverJoinConjuncts(RseNode* subRse, const BoolExprNodeStack& stack)
 	{
 		// Determine whether the join conjunct(s) should be delivered to the inner RSE being joined.
@@ -574,6 +577,13 @@ private:
 	Optimizer(thread_db* aTdbb, CompilerScratch* aCsb, RseNode* aRse, const BoolExprNodeStack& stack);
 
 	RecordSource* compile(BoolExprNodeStack* parentStack);
+
+	bool estimate(double& cost, double& cardinality);
+	void estimateInnerJoin(const StreamList& streams, double& cost, double& cardinality);
+	bool generateDependentJoin(RecordSourceNode* node, RiverList& rivers, StreamList& joinedStreams);
+	bool isDependentJoinPreferred(RecordSourceNode* node, double cost, double cardinality,
+								  const StreamList& streams, const RiverList& rivers,
+								  double outerCardinality);
 
 	void checkIndices();
 	void checkSorts();
@@ -937,6 +947,16 @@ public:
 	bool findJoinOrder();
 	River* formRiver();
 
+	double getCost() const
+	{
+		return bestCost;
+	}
+
+	double getCardinality() const
+	{
+		return MAX(bestCardinality, MINIMUM_CARDINALITY);
+	}
+
 protected:
 	void calculateStreamInfo();
 	void estimateCost(unsigned position, const StreamInfo* stream, double& cost, double& cardinality);
@@ -962,6 +982,7 @@ private:
 	unsigned remainingStreams = 0;
 	unsigned bestCount = 0;	// longest length of indexable streams
 	double bestCost = 0;	// cost of best join order
+	double bestCardinality = 0;	// cardinality of best join order
 
 	StreamInfoList innerStreams;
 	JoinedStreamList joinedStreams;
