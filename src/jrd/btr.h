@@ -48,6 +48,8 @@ class jrd_tra;
 template <typename T> class vec;
 class Statement;
 struct temporary_key;
+class Histogram;
+class HistogramBuilder;
 class thread_db;
 class BtrPageGCLock;
 class Sort;
@@ -110,6 +112,7 @@ struct index_desc
 		USHORT idx_itype;					// data of field in index
 		USHORT idx_length;					// data length in characters, if set (non zero)
 		float idx_selectivity;				// segment selectivity
+		ULONG idx_histogram;				// histogram page number, see irtd_histogram
 	} idx_rpt[MAX_INDEX_SEGMENTS];
 };
 
@@ -363,6 +366,7 @@ struct IndexCreation
 	sort_key_def* key_desc = nullptr;
 	USHORT key_length = 0;
 	USHORT nullIndLen = 0;
+	HistogramBuilder* histogram = nullptr;	// filled by fast_load() if assigned
 	SINT64 dup_recno = -1;
 	Firebird::AtomicCounter duplicates;
 

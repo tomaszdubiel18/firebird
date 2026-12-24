@@ -90,6 +90,7 @@
 #include "../jrd/ConfigTable.h"
 
 #include "../jrd/optimizer/Optimizer.h"
+#include "../jrd/Histogram.h"
 
 using namespace Jrd;
 using namespace Firebird;
@@ -1257,7 +1258,7 @@ double Optimizer::getDependentSelectivity()
 // See also explanation in the middle of Retrieval::makeInversion().
 //
 
-double Optimizer::estimateSelectivity(const BooleanList& filters, double cardinality, unsigned priorConjuncts)
+double Optimizer::estimateSelectivity(const BooleanList& filters, double cardinality, unsigned priorConjuncts) const
 {
 	// Get selectivities and order them
 	SortedArray<double, InlineStorage<double, OPT_STATIC_ITEMS> > selectivities;
@@ -1281,6 +1282,535 @@ double Optimizer::estimateSelectivity(const BooleanList& filters, double cardina
 		selectivity *= applyBackoff(factor, priorConjuncts++);
 
 	return selectivity;
+}
+
+
+//
+// Histogram based estimations.
+//
+// Conditions are usually estimated either by the average index selectivity (the same for a frequent and
+// for a rare value) or by the hardcoded factors (ranges and conditions not matched to any index).
+// If the compared value is known when the statement is prepared then the histogram gives the real
+// fraction of rows, so cardinality of a stream, order of joins and choice of indices become better.
+//
+// Nothing is changed for parameters, variables and fields of other streams: their values are not known,
+// functions below return nothing and the caller proceeds with the old estimation.
+//
+
+namespace
+{
+	// Longer lists are estimated by a sample of their items to limit the prepare time
+	constexpr unsigned MAX_ESTIMATED_LIST_ITEMS = 100;
+
+	// Check whether the value is known at the prepare time: it is a literal or the cast of a literal.
+	// Casts are not only CAST('2026-01-01' AS DATE) written by the user. They are also added implicitly
+	// to the items of IN (<list>) if types or lengths of the items are different, e.g. IN (1, 5000000000).
+	bool isKnownValue(const ValueExprNode* value)
+	{
+		while (const auto castNode = nodeAs<CastNode>(value))
+		{
+			// Domain could have constraints, format could depend on the session, blob requires a transaction
+			if (castNode->itemInfo || castNode->format.hasData() || castNode->castDesc.isBlob())
+				return false;
+
+			value = castNode->source;
+		}
+
+		return nodeIs<LiteralNode>(value);
+	}
+
+	// Calculate the known value. Buffer keeps the result of the cast.
+	void getKnownValue(thread_db* tdbb, CompilerScratch* csb, const ValueExprNode* value,
+		dsc& desc, Array<UCHAR>& buffer)
+	{
+		if (const auto castNode = nodeAs<CastNode>(value))
+		{
+			dsc sourceDesc;
+			Array<UCHAR> sourceBuffer(*tdbb->getDefaultPool());
+			getKnownValue(tdbb, csb, castNode->source, sourceDesc, sourceBuffer);
+
+			const_cast<CastNode*>(castNode)->getDesc(tdbb, csb, &desc);
+			desc.dsc_address = FB_ALIGN(buffer.getBuffer(desc.dsc_length + FB_ALIGNMENT), FB_ALIGNMENT);
+			MOV_move(tdbb, &sourceDesc, &desc);
+		}
+		else
+			desc = nodeAs<LiteralNode>(value)->litDesc;
+	}
+
+	// Make index key for the known value, result is false if this is not possible
+	bool makeHistogramKeys(thread_db* tdbb, CompilerScratch* csb, const index_desc* idx, const ValueExprNode* value,
+		SSHORT scale, USHORT keyType, bool starting, HalfStaticArray<HistogramKey, 2>& keys)
+	{
+		if (!isKnownValue(value))
+			return false;
+
+		temporary_key key;
+		key.key_flags = 0;
+		key.key_length = 0;
+		key.key_nulls = 0;
+
+		ThreadStatusGuard tempStatus(tdbb);
+
+		try
+		{
+			// There is no request yet, but it is not required to evaluate a literal
+			Array<UCHAR> buffer(*tdbb->getDefaultPool());
+			LiteralNode literal(*tdbb->getDefaultPool());
+			getKnownValue(tdbb, csb, value, literal.litDesc, buffer);
+
+			const ValueExprNode* const literalPtr = &literal;
+
+			if (BTR_make_key(tdbb, 1, &literalPtr, &scale, idx, &key, keyType, nullptr) != idx_e_ok)
+				return false;
+
+			// Partial key of the empty string is empty: everything starts with it.
+			// But it is an ordinary value for all other comparisons.
+			if (!key.key_length && !key.key_next && keyType == INTL_KEY_PARTIAL && !starting &&
+				BTR_make_key(tdbb, 1, &literalPtr, &scale, idx, &key, INTL_KEY_SORT, nullptr) != idx_e_ok)
+			{
+				return false;
+			}
+		}
+		catch (const Exception&)
+		{
+			// Cancellation or timeout, it must interrupt the prepare
+			if (tdbb->tdbb_flags & TDBB_sys_error)
+			{
+				tempStatus.copyToOriginal();
+				throw;
+			}
+
+			// Value can not be converted to the type of the key.
+			// The error (if any) should be reported by the execution.
+			return false;
+		}
+
+		for (const temporary_key* ptr = &key; ptr; ptr = ptr->key_next.get())
+		{
+			HistogramKey& result = keys.add();
+
+			// STARTING WITH '' matches everything but NULL, the empty prefix is processed properly
+			if (starting && !ptr->key_length)
+				continue;
+
+			if (!result.extract(ptr->key_data, ptr->key_length, idx->idx_count, idx->idx_flags & idx_descending))
+				return false;
+		}
+
+		return true;
+	}
+}
+
+std::optional<double> Optimizer::getHistogramSelectivity(const index_desc* idx, StreamType stream,
+	const IndexScratchSegment& segment, bool partialKey, double* scanSelectivity) const
+{
+	if (!idx->idx_rpt[0].idx_histogram || (csb->csb_g_flags & csb_internal))
+		return std::nullopt;
+
+	const auto tail = &csb->csb_rpt[stream];
+
+	if (!tail->csb_relation || tail->csb_local_table_number.has_value() ||
+		!tdbb->getDatabase()->dbb_config->getUseIndexHistograms())
+	{
+		return std::nullopt;
+	}
+
+	const bool descending = (idx->idx_flags & idx_descending);
+	const USHORT exactType = (idx->idx_flags & idx_unique) ? INTL_KEY_UNIQUE : INTL_KEY_SORT;
+
+	// Look at the values before loading of the histogram: usually they are not known,
+	// and such statements should not pay for reading of the page
+
+	switch (segment.scanType)
+	{
+		case segmentScanMissing:
+			break;
+
+		case segmentScanList:
+			for (const auto item : *segment.valueList)
+			{
+				if (!isKnownValue(item))
+					return std::nullopt;
+			}
+			break;
+
+		case segmentScanBetween:
+			if (!isKnownValue(segment.lowerValue) || !isKnownValue(segment.upperValue))
+				return std::nullopt;
+			break;
+
+		case segmentScanLess:
+			if (!isKnownValue(segment.upperValue))
+				return std::nullopt;
+			break;
+
+		case segmentScanGreater:
+		case segmentScanEqual:
+		case segmentScanEquivalent:
+		case segmentScanStarting:
+			if (!isKnownValue(segment.lowerValue))
+				return std::nullopt;
+			break;
+
+		default:
+			return std::nullopt;
+	}
+
+	if (!csb->csb_histograms)
+		csb->csb_histograms = FB_NEW_POOL(csb->csb_pool) HistogramCache(csb->csb_pool);
+
+	const auto histogram = csb->csb_histograms->get(tdbb, tail->csb_relation(tdbb), idx);
+
+	if (!histogram)
+		return std::nullopt;
+
+	const double minSelectivity = histogram->getMinFraction();
+	HalfStaticArray<HistogramKey, 2> keys;
+
+	// Partial key is used by collations where different keys could be equal ('a' and 'A' if the collation
+	// is case insensitive). All keys starting with the partial one are equal to the value.
+	const auto getEqual = [&](const ValueExprNode* value) -> std::optional<double>
+	{
+		keys.clear();
+
+		const USHORT keyType = partialKey ? INTL_KEY_PARTIAL : exactType;
+
+		if (!makeHistogramKeys(tdbb, csb, idx, value, segment.scale, keyType, false, keys))
+			return std::nullopt;
+
+		return partialKey ? histogram->getPrefixFraction(keys[0]) : histogram->getEqualFraction(keys[0]);
+	};
+
+	switch (segment.scanType)
+	{
+		case segmentScanMissing:
+			return MAX(histogram->getNullFraction(), minSelectivity);
+
+		case segmentScanEqual:
+		case segmentScanEquivalent:
+			return getEqual(segment.lowerValue);
+
+		case segmentScanList:
+		{
+			// Applications often pass the sorted list, so take the items evenly
+			const auto items = segment.valueList->begin();
+			const ULONG total = segment.valueList->getCount();
+			const ULONG increment = MAX(total / MAX_ESTIMATED_LIST_ITEMS, 1);
+
+			double selectivity = 0;
+			unsigned count = 0;
+			HalfStaticArray<HistogramKey, 8> usedKeys;
+
+			for (ULONG i = 0; i < total; i += increment)
+			{
+				const auto itemSelectivity = getEqual(items[i]);
+
+				if (!itemSelectivity.has_value())
+					return std::nullopt;
+
+				// Repeated values are looked up only once, see LookupValueList::init().
+				// Otherwise IN (0, 0) for the frequent value would be estimated as the whole table.
+				// Truncated keys could belong to different values, so they are always counted.
+				if (!keys[0].truncated)
+				{
+					bool repeated = false;
+
+					for (const auto& key : usedKeys)
+					{
+						if (key.length == keys[0].length && memcmp(key.data, keys[0].data, key.length) == 0)
+						{
+							repeated = true;
+							break;
+						}
+					}
+
+					if (repeated)
+					{
+						count++;
+						continue;
+					}
+
+					usedKeys.add(keys[0]);
+				}
+
+				selectivity += itemSelectivity.value();
+				count++;
+			}
+
+			if (!count)
+				return std::nullopt;
+
+			selectivity *= (double) total / count;
+			return MIN(selectivity, MAXIMUM_SELECTIVITY);
+		}
+
+		case segmentScanStarting:
+		{
+			const auto textType = (idx->idx_rpt[0].idx_itype >= idx_first_intl_string) ?
+				INTL_texttype_lookup(tdbb, INTL_INDEX_TO_TEXT(idx->idx_rpt[0].idx_itype)) : nullptr;
+
+			const bool multi = textType && (textType->getFlags() & TEXTTYPE_MULTI_STARTING_KEY);
+
+			if (!makeHistogramKeys(tdbb, csb, idx, segment.lowerValue, segment.scale,
+					multi ? INTL_KEY_MULTI_STARTING : INTL_KEY_PARTIAL, true, keys))
+			{
+				return std::nullopt;
+			}
+
+			double selectivity = 0;
+
+			for (const auto& key : keys)
+				selectivity += histogram->getPrefixFraction(key);
+
+			return MIN(selectivity, MAXIMUM_SELECTIVITY);
+		}
+
+		default:
+			break;
+	}
+
+	// Ranges. Segment has logical bounds (lower value is less than the upper one), while the histogram
+	// needs them in the index order. The flags are already swapped by matchBoolean() if index is descending.
+
+	const bool hasLower = (segment.scanType != segmentScanLess);
+	const bool hasUpper = (segment.scanType != segmentScanGreater);
+
+	const USHORT rangeType = partialKey ? INTL_KEY_PARTIAL : exactType;
+
+	if (hasLower && !makeHistogramKeys(tdbb, csb, idx, segment.lowerValue, segment.scale, rangeType, false, keys))
+		return std::nullopt;
+
+	if (hasUpper && !makeHistogramKeys(tdbb, csb, idx, segment.upperValue, segment.scale, rangeType, false, keys))
+		return std::nullopt;
+
+	HistogramKey* first = hasLower ? &keys[0] : nullptr;
+	HistogramKey* last = hasUpper ? &keys.back() : nullptr;
+
+	if (descending)
+		std::swap(first, last);
+
+	if (partialKey)
+	{
+		// The bound value is represented by the interval of keys, put it inside or outside of the range
+		if (first)
+			first->expand(segment.excludeLower);
+
+		if (last)
+			last->expand(!segment.excludeUpper);
+	}
+
+	if (scanSelectivity)
+		*scanSelectivity = histogram->getRangeFraction(first, false, last, segment.excludeUpper);
+
+	return histogram->getRangeFraction(first, segment.excludeLower, last, segment.excludeUpper);
+}
+
+// It is used if the condition is evaluated as a filter or if the matched index does not describe the field,
+// i.e. for the second and following segments of a compound index.
+
+std::optional<double> Optimizer::getHistogramSelectivity(StreamType stream, USHORT fieldId,
+	const IndexScratchSegment& segment) const
+{
+	const auto indices = csb->csb_rpt[stream].csb_idx;
+
+	if (!indices)
+		return std::nullopt;
+
+	for (const auto& idx : *indices)
+	{
+		// Expression is not a field, and conditional index describes only a part of the table
+		if (!idx.idx_rpt[0].idx_histogram ||
+			(idx.idx_flags & (idx_expression | idx_condition)) ||
+			idx.idx_rpt[0].idx_field != fieldId)
+		{
+			continue;
+		}
+
+		bool partialKey = false;
+
+		if (idx.idx_rpt[0].idx_itype >= idx_first_intl_string && !(idx.idx_flags & idx_unique))
+		{
+			const auto textType = INTL_texttype_lookup(tdbb, INTL_INDEX_TO_TEXT(idx.idx_rpt[0].idx_itype));
+			partialKey = (textType->getFlags() & TEXTTYPE_SEPARATE_UNIQUE);
+		}
+
+		const bool descending = (idx.idx_flags & idx_descending);
+		IndexScratchSegment indexSegment(*tdbb->getDefaultPool(), segment);
+		indexSegment.scale = segment.scale;		// it is not copied by the constructor
+
+		// Flags of the bounds must be given in the order of this index
+		if (descending)
+			std::swap(indexSegment.excludeLower, indexSegment.excludeUpper);
+
+		const auto selectivity = getHistogramSelectivity(&idx, stream, indexSegment, partialKey);
+
+		if (selectivity.has_value())
+			return selectivity;
+	}
+
+	return std::nullopt;
+}
+
+// Condition is not matched to an index, e.g. another index is better or the stream is read by the full scan.
+// Resulting number of rows still affects the join order, so find any index having the histogram
+// for this field and estimate the condition as if it would be matched to this index.
+//
+// Condition of a conditional index is compiled separately and refers to its table as to the stream 0,
+// while the stream 0 of the statement could be another table. In this case the real stream is passed by the caller.
+
+std::optional<double> Optimizer::getHistogramSelectivity(const BoolExprNode* node,
+	std::optional<StreamType> indexedStream) const
+{
+	// Nodes are not modified here, but the segment refers non-constant values
+	const auto cmpNode = const_cast<ComparativeBoolNode*>(nodeAs<ComparativeBoolNode>(node));
+	const auto missingNode = nodeAs<MissingBoolNode>(node);
+	const auto listNode = const_cast<InListBoolNode*>(nodeAs<InListBoolNode>(node));
+
+	const ValueExprNode* match = nullptr;
+	ValueExprNode* value = nullptr;
+	bool forward = true;
+
+	if (cmpNode)
+	{
+		match = cmpNode->arg1;
+		value = cmpNode->arg2;
+
+		if (cmpNode->blrOp != blr_between && cmpNode->blrOp != blr_starting && isKnownValue(match))
+		{
+			value = cmpNode->arg1;
+			match = cmpNode->arg2;
+			forward = false;
+		}
+
+		if (!isKnownValue(value))
+			return std::nullopt;
+	}
+	else if (listNode)
+	{
+		match = listNode->arg;
+
+		if (!listNode->lookup)
+			return std::nullopt;
+	}
+	else if (missingNode)
+		match = missingNode->arg;
+
+	const auto fieldNode = nodeAs<FieldNode>(match);
+
+	if (!fieldNode)
+		return std::nullopt;
+
+	const StreamType stream = indexedStream.value_or(fieldNode->fieldStream);
+
+	if (stream >= csb->csb_rpt.getCount())
+		return std::nullopt;
+
+	if (!csb->csb_rpt[stream].csb_idx)
+		return std::nullopt;
+
+	IndexScratchSegment segment(*tdbb->getDefaultPool());
+	dsc matchDesc, valueDesc;
+
+	if (!missingNode)
+	{
+		const auto format = CMP_format(tdbb, csb, stream);
+
+		if (fieldNode->fieldId >= format->fmt_count)
+			return std::nullopt;
+
+		matchDesc = format->fmt_desc[fieldNode->fieldId];
+
+		if (matchDesc.dsc_dtype == dtype_int64 || matchDesc.dsc_dtype == dtype_int128)
+			segment.scale = matchDesc.dsc_scale;
+
+		if (cmpNode)
+			value->getDesc(tdbb, csb, &valueDesc);
+		else
+			listNode->list->getDesc(tdbb, csb, &valueDesc);
+
+		// The same rule as in Retrieval::matchBoolean(): if index can not be used to compare these types
+		// (e.g. string field with a number) then order of its keys differs from the order of comparison
+		if (!BTR_types_comparable(matchDesc, valueDesc))
+			return std::nullopt;
+
+		if (cmpNode && cmpNode->arg3)
+		{
+			dsc upperDesc;
+			cmpNode->arg3->getDesc(tdbb, csb, &upperDesc);
+
+			if (!BTR_types_comparable(matchDesc, upperDesc))
+				return std::nullopt;
+		}
+	}
+
+	bool excludeBound = false;
+	bool negate = false;
+
+	if (missingNode)
+		segment.scanType = segmentScanMissing;
+	else if (listNode)
+	{
+		segment.scanType = segmentScanList;
+		segment.valueList = listNode->lookup;
+	}
+	else
+	{
+		segment.lowerValue = segment.upperValue = value;
+
+		switch (cmpNode->blrOp)
+		{
+			case blr_eql:
+			case blr_equiv:
+				segment.scanType = segmentScanEqual;
+				break;
+
+			case blr_neq:
+				segment.scanType = segmentScanEqual;
+				negate = true;
+				break;
+
+			case blr_gtr:
+			case blr_geq:
+				segment.scanType = forward ? segmentScanGreater : segmentScanLess;
+				excludeBound = (cmpNode->blrOp == blr_gtr);
+				break;
+
+			case blr_lss:
+			case blr_leq:
+				segment.scanType = forward ? segmentScanLess : segmentScanGreater;
+				excludeBound = (cmpNode->blrOp == blr_lss);
+				break;
+
+			case blr_between:
+				segment.scanType = segmentScanBetween;
+				segment.upperValue = cmpNode->arg3;
+				break;
+
+			case blr_starting:
+				if (!matchDesc.isText())
+					return std::nullopt;
+				segment.scanType = segmentScanStarting;
+				break;
+
+			default:
+				return std::nullopt;
+		}
+	}
+
+	segment.excludeLower = segment.excludeUpper = excludeBound;
+
+	const auto selectivity = getHistogramSelectivity(stream, fieldNode->fieldId, segment);
+
+	if (!selectivity.has_value() || !negate)
+		return selectivity;
+
+	// "Not equal" is everything but the value itself and NULLs. Index is never used for it
+	// but the number of remaining rows is important for the join order. It was estimated as 1% before.
+	segment.scanType = segmentScanMissing;
+	const auto nulls = getHistogramSelectivity(stream, fieldNode->fieldId, segment);
+
+	return MAX(MAXIMUM_SELECTIVITY - selectivity.value() - nulls.value_or(0),
+		MAXIMUM_SELECTIVITY / MAX(csb->csb_rpt[stream].csb_cardinality, MINIMUM_CARDINALITY));
 }
 
 
@@ -3273,7 +3803,7 @@ RecordSource* Optimizer::generateRetrieval(StreamType stream,
 
 	if (rsb)
 	{
-		filterSelectivity = Optimizer::estimateSelectivity(filters, rsb->getCardinality());
+		filterSelectivity = estimateSelectivity(filters, rsb->getCardinality());
 	}
 	else
 	{

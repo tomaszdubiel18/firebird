@@ -44,6 +44,7 @@
 #include "../jrd/recsrc/RecordSource.h"
 
 #include <cmath>
+#include <optional>
 
 namespace Jrd {
 
@@ -77,6 +78,7 @@ inline constexpr double DEFAULT_INDEX_COST = 3.0;
 
 
 struct index_desc;
+struct IndexScratchSegment;
 class jrd_rel;
 class IndexTableScan;
 class DeclareLocalTableNode;
@@ -391,18 +393,19 @@ public:
 		return statement ? statement->getPlan(tdbb, detailed) : "";
 	}
 
-	static double getSelectivity(const BoolExprNode* node)
+	// Stream must be passed only for the condition of a conditional index, see getHistogramSelectivity()
+	double getSelectivity(const BoolExprNode* node, std::optional<StreamType> indexedStream = std::nullopt) const
 	{
 		if (const auto notNode = nodeAs<NotBoolNode>(node))
 		{
-			const auto factor = MAXIMUM_SELECTIVITY - getSelectivity(notNode->arg);
+			const auto factor = MAXIMUM_SELECTIVITY - getSelectivity(notNode->arg, indexedStream);
 			return factor ? factor : DEFAULT_SELECTIVITY;
 		}
 
 		if (const auto binaryNode = nodeAs<BinaryBoolNode>(node))
 		{
-			const auto selectivity1 = getSelectivity(binaryNode->arg1);
-			const auto selectivity2 = getSelectivity(binaryNode->arg2);
+			const auto selectivity1 = getSelectivity(binaryNode->arg1, indexedStream);
+			const auto selectivity2 = getSelectivity(binaryNode->arg2, indexedStream);
 
 			if (binaryNode->blrOp == blr_and)
 				return selectivity1 * selectivity2;
@@ -412,6 +415,12 @@ public:
 
 			fb_assert(false);
 		}
+
+		// Use the real value distribution if it is known instead of the hardcoded factors below.
+		// It was a static method before, now it needs an access to the indices of the stream.
+		const auto estimation = getHistogramSelectivity(node, indexedStream);
+		if (estimation.has_value())
+			return estimation.value();
 
 		auto factor = REDUCE_SELECTIVITY_FACTOR_OTHER;
 
@@ -461,7 +470,24 @@ public:
 		return MIN(factor, MAXIMUM_SELECTIVITY / 2);
 	}
 
-	static double estimateSelectivity(const BooleanList& filters, double cardinality = 0, unsigned priorConjuncts = 0);
+	double estimateSelectivity(const BooleanList& filters, double cardinality = 0, unsigned priorConjuncts = 0) const;
+
+	// Estimate condition for the leading segment of the index using its histogram.
+	// Returns nothing if there is no histogram or compared values are unknown,
+	// in this case caller must use the estimation that does not depend on the value.
+	//
+	// If required, returns also the fraction of keys that are read by the index scan. It is bigger than
+	// the selectivity for "field > value": scan starts at the value and has to skip all its duplicates.
+	std::optional<double> getHistogramSelectivity(const index_desc* idx, StreamType stream,
+		const IndexScratchSegment& segment, bool partialKey, double* scanSelectivity = nullptr) const;
+
+	// Estimate condition for the field using any index of the stream that has this field as the leading segment
+	std::optional<double> getHistogramSelectivity(StreamType stream, USHORT fieldId,
+		const IndexScratchSegment& segment) const;
+
+	// The same for the condition that is not matched to an index and is evaluated as a filter
+	std::optional<double> getHistogramSelectivity(const BoolExprNode* node,
+		std::optional<StreamType> indexedStream) const;
 
 	double getDependentSelectivity();
 
@@ -748,12 +774,12 @@ struct InversionCandidate
 	Firebird::Array<DbKeyRangeNode*> dbkeyRanges;
 	SortedStreamList dependentFromStreams;
 
-	void applyFilters(double cardinality)
+	void applyFilters(const Optimizer* optimizer, double cardinality)
 	{
 		fb_assert(selectivity == matchSelectivity);
 		fb_assert(filterSelectivity == MAXIMUM_SELECTIVITY);
 		const auto matchCount = (unsigned) matches.getCount();
-		filterSelectivity = Optimizer::estimateSelectivity(filters, cardinality, matchCount);
+		filterSelectivity = optimizer->estimateSelectivity(filters, cardinality, matchCount);
 		selectivity *= filterSelectivity;
 	}
 };

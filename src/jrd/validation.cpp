@@ -2071,6 +2071,25 @@ Validation::RTN Validation::walk_index(jrd_rel* relation, index_root_page* root_
 
 	Tablespace::lock(vdr_tdbb, pageSpaceId);
 
+	// Histogram page is referenced only from the index root page. Visit it here, otherwise
+	// it would be reported as an orphan page (and released by the repair, while still referenced).
+	const auto key_descriptor = (const irtd*) ((UCHAR*) root_page + root_page->irt_rpt[id].irt_desc);
+
+	if (key_descriptor->irtd_histogram)
+	{
+		WIN window(pageSpaceId);
+		index_histogram_page* page = nullptr;
+		fetch_page(true, PageNumber(pageSpaceId, key_descriptor->irtd_histogram), pag_histogram, &window, &page);
+
+		if (page->hst_header.pag_type == pag_histogram && page->hst_relation != relation->getId())
+		{
+			corrupt(VAL_INDEX_PAGE_CORRUPT, relation, id + 1,
+				pageSpaceId, key_descriptor->irtd_histogram, 0, 0, __FILE__, __LINE__);
+		}
+
+		release_page(&window);
+	}
+
 	const bool unique = (root_page->irt_rpt[id].irt_flags & (irt_unique | idx_primary));
 	const bool descending = (root_page->irt_rpt[id].irt_flags & irt_descending);
 	const bool condition = (root_page->irt_rpt[id].irt_flags & irt_condition);

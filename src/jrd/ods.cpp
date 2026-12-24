@@ -143,7 +143,8 @@ Firebird::string pagtype(UCHAR type)
 		"index B-tree",
 		"blob",
 		"generators",
-		"SCN inventory"
+		"SCN inventory",
+		"index histogram"
 	};
 
 	Firebird::string rc;

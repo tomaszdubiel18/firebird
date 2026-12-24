@@ -134,7 +134,9 @@ inline constexpr USHORT ODS_CURRENT13	= 1;
 // Minor versions for ODS 14
 
 inline constexpr USHORT ODS_CURRENT14_0	= 0;	// Firebird 6.0 features
-inline constexpr USHORT ODS_CURRENT14	= 0;
+inline constexpr USHORT ODS_CURRENT14_1	= 1;	// Index histograms: irtd is extended, so index root pages
+												// of ODS 14.0 can not be read, see ODS_RELEASED
+inline constexpr USHORT ODS_CURRENT14	= 1;
 
 // useful ODS macros. These are currently used to flag the version of the
 // system triggers and system indices in ini.e
@@ -157,6 +159,7 @@ inline constexpr USHORT ODS_12_0	= ENCODE_ODS(ODS_VERSION12, 0);
 inline constexpr USHORT ODS_13_0	= ENCODE_ODS(ODS_VERSION13, 0);
 inline constexpr USHORT ODS_13_1	= ENCODE_ODS(ODS_VERSION13, 1);
 inline constexpr USHORT ODS_14_0	= ENCODE_ODS(ODS_VERSION14, 0);
+inline constexpr USHORT ODS_14_1	= ENCODE_ODS(ODS_VERSION14, 1);
 
 inline constexpr USHORT ODS_FIREBIRD_FLAG = 0x8000;
 
@@ -178,13 +181,13 @@ inline constexpr USHORT DECODE_ODS_MINOR(USHORT ods_version)
 inline constexpr USHORT ODS_VERSION = ODS_VERSION14;		// Current ODS major version -- always
 															// the highest.
 
-inline constexpr USHORT ODS_RELEASED = ODS_CURRENT14_0;		// The lowest stable minor version
+inline constexpr USHORT ODS_RELEASED = ODS_CURRENT14_1;		// The lowest stable minor version
 															// number for this ODS_VERSION!
 
 inline constexpr USHORT ODS_CURRENT = ODS_CURRENT14;		// The highest defined minor version
 															// number for this ODS_VERSION!
 
-inline constexpr USHORT ODS_CURRENT_VERSION = ODS_14_0;		// Current ODS version in use which includes
+inline constexpr USHORT ODS_CURRENT_VERSION = ODS_14_1;		// Current ODS version in use which includes
 															// both major and minor ODS versions!
 
 
@@ -230,7 +233,8 @@ inline constexpr SCHAR pag_index			= 7;		// Index (B-tree) page
 inline constexpr SCHAR pag_blob				= 8;		// Blob data page
 inline constexpr SCHAR pag_ids				= 9;		// Gen-ids
 inline constexpr SCHAR pag_scns				= 10;		// SCN's inventory page
-inline constexpr SCHAR pag_max				= 10;		// Max page type
+inline constexpr SCHAR pag_histogram		= 11;		// Index histogram page
+inline constexpr SCHAR pag_max				= 11;		// Max page type
 
 // Pre-defined page numbers
 
@@ -255,7 +259,7 @@ namespace Ods {
 inline constexpr bool pag_crypt_page[pag_max + 1] = {false, false, false,
 													 false, false, true,	// data
 													 false, true, true,		// index, blob
-													 true, false};			// generators
+													 true, false, true};	// generators, histogram
 
 // pag_flags for any page type
 
@@ -479,13 +483,53 @@ struct irtd
 	USHORT irtd_itype;
 	USHORT irtd_length;				// length in characters, if not zero
 	float irtd_selectivity;
+	ULONG irtd_histogram;			// histogram page number, used by the leading segment only,
+									// page is located in the same page space as the index tree
 };
 
-static_assert(sizeof(struct irtd) == 12, "struct irtd size mismatch");
+static_assert(sizeof(struct irtd) == 16, "struct irtd size mismatch");
 static_assert(offsetof(struct irtd, irtd_field) == 0, "irtd_field offset mismatch");
 static_assert(offsetof(struct irtd, irtd_itype) == 2, "irtd_itype offset mismatch");
 static_assert(offsetof(struct irtd, irtd_length) == 4, "irtd_length offset mismatch");
 static_assert(offsetof(struct irtd, irtd_selectivity) == 8, "irtd_selectivity offset mismatch");
+static_assert(offsetof(struct irtd, irtd_histogram) == 12, "irtd_histogram offset mismatch");
+
+// Index histogram page, see also Histogram.cpp
+//
+// Every index has at most one such page, it is referenced from the descriptor of the leading segment.
+// It is a separate page because the index root page is shared by all indices of the table and
+// has no free space for it. Page contains parts of index keys, i.e. user data, so it is encrypted.
+//
+// Every step is stored unaligned as: four floats (range rows, range keys, bound rows, bound keys),
+// length of the bound (the highest bit means it is truncated) and the bound itself (leading part of index key)
+
+struct index_histogram_page
+{
+	pag hst_header;
+	USHORT hst_relation;			// relation id (for consistency)
+	USHORT hst_index;				// index id (for consistency)
+	USHORT hst_count;				// number of steps, zero means the histogram is not usable
+	USHORT hst_length;				// length of used part of the page
+	FB_UINT64 hst_rows;				// number of index entries
+	FB_UINT64 hst_nulls;			// number of entries with NULL in the leading segment
+	USHORT hst_field;				// definition of the index the histogram was collected for:
+	USHORT hst_itype;				// field and type of the leading segment,
+	USHORT hst_flags;				// index flags
+	USHORT hst_keys;				// and number of segments
+	UCHAR hst_data[1];				// steps
+};
+
+static_assert(offsetof(struct index_histogram_page, hst_relation) == 16, "hst_relation offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_index) == 18, "hst_index offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_count) == 20, "hst_count offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_length) == 22, "hst_length offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_rows) == 24, "hst_rows offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_nulls) == 32, "hst_nulls offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_field) == 40, "hst_field offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_itype) == 42, "hst_itype offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_flags) == 44, "hst_flags offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_keys) == 46, "hst_keys offset mismatch");
+static_assert(offsetof(struct index_histogram_page, hst_data) == 48, "hst_data offset mismatch");
 
 // possible index states
 inline constexpr UCHAR irt_unused		= 0;	// empty slot

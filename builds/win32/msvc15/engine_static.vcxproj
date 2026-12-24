@@ -74,6 +74,7 @@
     <ClCompile Include="..\..\..\src\jrd\BulkInsert.cpp" />
     <ClCompile Include="..\..\..\src\jrd\btn.cpp" />
     <ClCompile Include="..\..\..\src\jrd\btr.cpp" />
+    <ClCompile Include="..\..\..\src\jrd\Histogram.cpp" />
     <ClCompile Include="..\..\..\src\jrd\builtin.cpp" />
     <ClCompile Include="..\..\..\src\jrd\cch.cpp" />
     <ClCompile Include="..\..\..\src\jrd\cmp.cpp" />
@@ -254,6 +255,7 @@
     <ClInclude Include="..\..\..\src\jrd\blp.h" />
     <ClInclude Include="..\..\..\src\jrd\btn.h" />
     <ClInclude Include="..\..\..\src\jrd\btr.h" />
+    <ClInclude Include="..\..\..\src\jrd\Histogram.h" />
     <ClInclude Include="..\..\..\src\jrd\btr_proto.h" />
     <ClInclude Include="..\..\..\src\jrd\build_no.h" />
     <ClInclude Include="..\..\..\src\jrd\cch.h" />

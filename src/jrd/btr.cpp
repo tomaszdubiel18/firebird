@@ -37,6 +37,7 @@
 #include "../jrd/ods.h"
 #include "../jrd/val.h"
 #include "../jrd/btr.h"
+#include "../jrd/Histogram.h"
 #include "../jrd/btn.h"
 #include "../jrd/req.h"
 #include "../jrd/tra.h"
@@ -266,6 +267,50 @@ static USHORT compress_root(thread_db*, index_root_page*);
 static void copy_key(const temporary_mini_key*, temporary_mini_key*);
 static contents delete_node(thread_db*, WIN*, UCHAR*);
 static void delete_tree(thread_db*, MetaId, MetaId, PageNumber, PageNumber);
+
+// Definition of the index the histogram is collected for. It is stored on the histogram page to be sure
+// that the page really belongs to the index: slots of the index root page are reused, while statistics
+// is collected without locking of the index.
+struct HistogramOwner
+{
+	static constexpr USHORT FLAGS = irt_unique | irt_descending | irt_expression | irt_condition;
+
+	HistogramOwner(MetaId aRelationId, const index_desc* idx)
+		: relationId(aRelationId), indexId(idx->idx_id),
+		  field(idx->idx_rpt[0].idx_field), itype(idx->idx_rpt[0].idx_itype),
+		  flags(idx->idx_flags & FLAGS), keys(idx->idx_count)
+	{}
+
+	HistogramOwner(const index_root_page* root, const index_root_page::irt_repeat* slot, MetaId aIndexId)
+		: relationId(root->irt_relation), indexId(aIndexId),
+		  flags(slot->irt_flags & FLAGS), keys(slot->irt_keys)
+	{
+		const auto leading = (const irtd*) ((const UCHAR*) root + slot->irt_desc);
+		field = leading->irtd_field;
+		itype = leading->irtd_itype;
+	}
+
+	// Index id is not compared, it is stored for diagnostics only: the old page
+	// belongs to the back slot with another id after the index was moved to another tablespace
+	bool operator==(const HistogramOwner& other) const
+	{
+		return relationId == other.relationId && field == other.field && itype == other.itype &&
+			flags == other.flags && keys == other.keys;
+	}
+
+	MetaId relationId;
+	MetaId indexId;
+	USHORT field;
+	USHORT itype;
+	USHORT flags;
+	USHORT keys;
+};
+
+static ULONG& get_histogram_page(index_root_page*, const index_root_page::irt_repeat*);
+static void delete_histogram(thread_db*, MetaId, PageNumber, PageNumber);
+static ULONG create_histogram(thread_db*, ULONG, const HistogramOwner&, const HistogramBuilder&);
+static ULONG create_histogram(thread_db*, PageNumber, const HistogramOwner&, const HistogramBuilder&);
+static bool update_histogram(thread_db*, PageNumber, const HistogramOwner&, const HistogramBuilder&);
 
 template<typename RS>
 static ULONG fast_load(thread_db*, IndexCreation&, SelectivityList&, RS* scb);
@@ -1436,14 +1481,34 @@ void BTR_create(thread_db* tdbb,
 
 	Tablespace::lock(tdbb, idx->idx_pg_space_id);
 
+	// Collect the histogram while sorted keys are being written to the leaf pages.
+	// So a new index (including the one created by restore) has the histogram from the beginning.
+	//
+	// Temporary tables are skipped: their indices are usually created on the empty table, while indices of
+	// DECLARE LOCAL TABLE are created by every execution of the routine and the optimizer never sees them filled.
+	HistogramBuilder histogram(*tdbb->getDefaultPool(), idx->idx_count, idx->idx_flags & idx_descending);
+	AutoSetRestore<HistogramBuilder*> autoHistogram(&creation.histogram,
+		relation->isTemporary() ? nullptr : &histogram);
+
 	// Now that the index id has been checked out, create the index.
 	idx->idx_root = fast_load<PartitionedSort>(tdbb, creation, selectivity, creation.sort);
+	histogram.finish(dbb->dbb_page_size);
+
+	// Page is allocated before the index root page is fetched, see create_histogram()
+	const auto histogramPage = create_histogram(tdbb, PageNumber(idx->idx_pg_space_id, idx->idx_root),
+		HistogramOwner(relation->getId(), idx), histogram);
 
 	// Index is created.  Go back to the index root page and update it to
 	// point to the index.
 
 	WIN window(rootPage.value());
 	const auto root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+
+	// Histogram page must be written before the reference to it.
+	// Precedence must be set up before the root page is marked.
+	if (histogramPage)
+		CCH_precedence(tdbb, &window, PageNumber(idx->idx_pg_space_id, histogramPage));
+
 	CCH_MARK(tdbb, &window);
 
 	const auto transaction = creation.transaction;
@@ -1474,6 +1539,7 @@ void BTR_create(thread_db* tdbb,
 	}
 
 	update_selectivity(root, idx->idx_id, selectivity);
+	get_histogram_page(root, indexRpt) = histogramPage;
 
 	CCH_RELEASE(tdbb, &window);
 }
@@ -1519,12 +1585,26 @@ bool BTR_delete_index(thread_db* tdbb, WIN* window, MetaId id, bool withCleanup)
 
 		// remove the pointer to the top-level index page before we delete it
 		CCH_MARK(tdbb, window);
+
+		// The same for the histogram page. Slot without the index tree does not own a histogram:
+		// it could be a just reserved back slot having a copy of the descriptor of another index.
+		ULONG histogramPage = 0;
+
+		if (rootPage)
+			std::swap(histogramPage, get_histogram_page(root, irt_desc));
+
 		irt_desc->setEmpty();
 
 		const PageNumber prior(window->win_page);
 		const USHORT relation_id = root->irt_relation;
 
 		CCH_RELEASE(tdbb, window);
+
+		if (histogramPage)
+		{
+			delete_histogram(tdbb, relation_id,
+				PageNumber(rootPage.value().getPageSpaceID(), histogramPage), prior);
+		}
 
 		if (rootPage)
 			delete_tree(tdbb, relation_id, id, rootPage.value(), prior);
@@ -1821,6 +1901,7 @@ bool BTR_description(thread_db* tdbb, Cached::Relation* relation, const index_ro
 		idx_desc->idx_itype = key_descriptor->irtd_itype;
 		idx_desc->idx_length = key_descriptor->irtd_length;
 		idx_desc->idx_selectivity = key_descriptor->irtd_selectivity;
+		idx_desc->idx_histogram = key_descriptor->irtd_histogram;
 		ptr += sizeof(irtd);
 	}
 	idx->idx_selectivity = idx->idx_rpt[idx->idx_count - 1].idx_selectivity;
@@ -3206,6 +3287,10 @@ static ModifyIrtRepeatValue modifyIrtRepeat(thread_db* tdbb, index_root_page::ir
 				const auto newRootPage = irt_desc->getRootPage();
 				irt_desc->setNormal(orgRootPage.value());
 				backIrtDesc->setKill(newRootPage.value());
+
+				// Histogram page is located in the page space of its index, so it goes together with
+				// the index tree: old one is returned to the index, new one is deleted with the back slot
+				std::swap(get_histogram_page(root, irt_desc), get_histogram_page(root, backIrtDesc));
 			}
 
 			// drop index
@@ -3650,7 +3735,15 @@ void BTR_reserve_slot(thread_db* tdbb, IndexCreation& creation)
 		}
 	}
 
+	// New index has no histogram page yet, it will be assigned after the index is loaded.
+	// Clean it up here as descriptors are filled at the many places and could contain garbage.
+	for (unsigned i = 0; i < idx->idx_count; i++)
+		idx->idx_rpt[i].idx_histogram = 0;
+
 	// Exploit the fact idx_repeat structure matches ODS IRTD one
+	static_assert(sizeof(index_desc::idx_repeat) == sizeof(irtd), "idx_repeat and irtd mismatch");
+	static_assert(offsetof(index_desc::idx_repeat, idx_histogram) == offsetof(irtd, irtd_histogram),
+		"idx_repeat and irtd mismatch");
 	memcpy(desc, idx->idx_rpt, len);
 	CCH_RELEASE(tdbb, &window);
 }
@@ -3702,6 +3795,7 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 
 	const bool descending = (indexRpt->irt_flags & irt_descending);
 	const ULONG segments = indexRpt->irt_keys;
+	const HistogramOwner histogramOwner(root, indexRpt, id);
 
 	window.win_flags = WIN_large_scan;
 	window.win_scans = 1;
@@ -3731,7 +3825,10 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 	duplicatesList.grow(segments);
 	memset(duplicatesList.begin(), 0, segments * sizeof(FB_UINT64));
 
-	//const Database* dbb = tdbb->getDatabase();
+	const Database* dbb = tdbb->getDatabase();
+
+	// Histogram is collected during the same walk, so it does not require additional page reads
+	HistogramBuilder histogram(*tdbb->getDefaultPool(), segments, descending);
 
 	// go through all the leaf nodes and count them;
 	// also count how many of them are duplicates
@@ -3749,6 +3846,7 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 
 			++nodes;
 			l = node.length + node.prefix;
+			bool sameLeading = false;
 
 			if (segments > 1 && !firstNode)
 			{
@@ -3823,6 +3921,8 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 
 				for (ULONG i = count + 1; i <= segments; i++)
 					duplicatesList[segments - i]++;
+
+				sameLeading = (ULONG(count) < segments);
 			}
 
 			// figure out if this is a duplicate
@@ -3833,7 +3933,10 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 				dup = (!node.length && (l == key.key_length));
 
 			if (dup && !firstNode)
+			{
 				++duplicates;
+				sameLeading = true;
+			}
 
 			if (firstNode)
 				firstNode = false;
@@ -3841,6 +3944,7 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 			// keep the key value current for comparison with the next key
 			key.key_length = l;
 			memcpy(key.key_data + node.prefix, node.data, node.length);
+			histogram.add(key.key_data, key.key_length, sameLeading);
 			pointer = node.readNode(pointer, true);
 		}
 
@@ -3863,13 +3967,69 @@ void BTR_selectivity(thread_db* tdbb, jrd_rel* relation, MetaId id, SelectivityL
 	else
 		selectivity[0] = (float) (nodes ? 1.0 / (float) (nodes - duplicates) : 0.0);
 
+	histogram.finish(dbb->dbb_page_size);
+
 	// Store the selectivity on the root page
 	window.win_page = rootPage.value();
 	window.win_flags = 0;
-	const auto write_root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
-	CCH_MARK(tdbb, &window);
-	update_selectivity(write_root, id, selectivity);
-	CCH_RELEASE(tdbb, &window);
+
+	const ULONG pageSpaceId = pageNumber.value().getPageSpaceID();
+	ULONG newHistogramPage = 0;
+
+	while (true)
+	{
+		const auto write_root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+
+		// The index could be dropped (and maybe its slot was reused) while its pages were walked.
+		// Then the collected data describes something that does not exist anymore.
+		const auto writeRpt = (id < write_root->irt_count) ? &write_root->irt_rpt[id] : nullptr;
+		const auto currentRoot = writeRpt ? writeRpt->getRootPage() : std::nullopt;
+
+		if (!currentRoot || currentRoot.value().getPageSpaceID() != pageSpaceId ||
+			!(HistogramOwner(write_root, writeRpt, id) == histogramOwner))
+		{
+			CCH_RELEASE(tdbb, &window);
+			break;
+		}
+
+		// Usually the page exists already and is updated in place.
+		//
+		// A new page is never allocated by the attachment that validates the database. Validation reads system
+		// tables, and the optimizer calculates missing statistics for them on the fly. If the page appeared after
+		// the indices of the table had been walked, gfix would consider it an orphan and release it
+		// while the index still refers to it. Histogram will be created by the next SET STATISTICS.
+		const ULONG oldHistogramPage = get_histogram_page(write_root, writeRpt);
+		const bool updated = oldHistogramPage &&
+			update_histogram(tdbb, PageNumber(pageSpaceId, oldHistogramPage), histogramOwner, histogram);
+
+		if (!updated && !newHistogramPage && !histogram.isEmpty() && !tdbb->getAttachment()->att_validation)
+		{
+			// Index has no histogram page yet. It must not be allocated while the root page is fetched,
+			// see create_histogram(). So release the root page and check everything once again after that.
+			CCH_RELEASE(tdbb, &window);
+			newHistogramPage = create_histogram(tdbb, pageSpaceId, histogramOwner, histogram);
+			continue;
+		}
+
+		if (!updated && newHistogramPage)
+			CCH_precedence(tdbb, &window, PageNumber(pageSpaceId, newHistogramPage));
+
+		CCH_MARK(tdbb, &window);
+		update_selectivity(write_root, id, selectivity);
+
+		if (!updated)
+		{
+			get_histogram_page(write_root, writeRpt) = newHistogramPage;
+			newHistogramPage = 0;
+		}
+
+		CCH_RELEASE(tdbb, &window);
+		break;
+	}
+
+	// Concurrent SET STATISTICS was faster or the index has disappeared, new page is not needed
+	if (newHistogramPage)
+		delete_histogram(tdbb, relation->getId(), PageNumber(pageSpaceId, newHistogramPage), ZERO_PAGE_NUMBER);
 }
 
 
@@ -4063,6 +4223,12 @@ void BTR_copy_index(thread_db* tdbb, jrd_rel* relation, MetaId indexId, ULONG pa
 		creation.key_length = key_length;
 		creation.nullIndLen = nullIndLen;
 
+		// Old histogram page remains in the old page space together with the old index tree and
+		// they both are referenced by the back slot. New histogram is collected for the new index tree.
+		// The reference is copied below, when both slots are changed at once.
+		HistogramBuilder histogram(*tdbb->getDefaultPool(), idx.idx_count, idx.idx_flags & idx_descending);
+		creation.histogram = &histogram;
+
 		BTR_reserve_slot(tdbb, creation);
 		const auto backIndexId = idx.idx_id;
 
@@ -4089,8 +4255,16 @@ void BTR_copy_index(thread_db* tdbb, jrd_rel* relation, MetaId indexId, ULONG pa
 
 		// window will be released by IndexNodes::get() during fast_load()
 		const ULONG newRootPage = fast_load<IndexNodes>(tdbb, creation, selectivity, &indexNodes);
+		histogram.finish(tdbb->getDatabase()->dbb_page_size);
+
+		const auto histogramPage = create_histogram(tdbb, PageNumber(pageSpaceId, newRootPage),
+			HistogramOwner(relation->getId(), &idx), histogram);
 
 		root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &rootWindow);
+
+		if (histogramPage)
+			CCH_precedence(tdbb, &rootWindow, PageNumber(pageSpaceId, histogramPage));
+
 		CCH_MARK(tdbb, &rootWindow);
 
 		indexRpt = &root->irt_rpt[indexId];
@@ -4100,6 +4274,11 @@ void BTR_copy_index(thread_db* tdbb, jrd_rel* relation, MetaId indexId, ULONG pa
 		backRpt->setInProgress(oldRootPage, traNumber);
 
 		update_selectivity(root, indexId, selectivity);
+
+		// Root page was released while the index was being copied, so take the actual reference:
+		// histogram page could be allocated by SET STATISTICS meanwhile
+		get_histogram_page(root, backRpt) = get_histogram_page(root, indexRpt);
+		get_histogram_page(root, indexRpt) = histogramPage;
 	}
 
 	CCH_RELEASE(tdbb, &rootWindow);
@@ -5509,6 +5688,7 @@ static ULONG fast_load(thread_db* tdbb,
 			bucket->btr_prefix_total += prefix;
 			pointer = newNode.writeNode(pointer, true);
 			previousNode = newNode;
+			bool sameLeading = false;
 
 			// if we have a compound-index calculate duplicates per segment.
 			if (segments > 1 && count > 1)
@@ -5583,6 +5763,8 @@ static ULONG fast_load(thread_db* tdbb,
 
 				for (ULONG i = segment + 1; i <= segments; i++)
 					duplicatesList[segments - i]++;
+
+				sameLeading = (ULONG(segment) < segments);
 			}
 
 			// check if this is a duplicate node
@@ -5591,6 +5773,7 @@ static ULONG fast_load(thread_db* tdbb,
 			if (duplicate && (count > 1))
 			{
 				++duplicates;
+				sameLeading = true;
 				if (unique && primarySeen && isPrimary && !(isr->isr_flags & ISR_null) &&
 					(creation.checkDuplicates == IdxCheckDups::WhenBuild))
 				{
@@ -5612,6 +5795,9 @@ static ULONG fast_load(thread_db* tdbb,
 			// Remember the last key inserted to compress the next one.
 			leafKey->key_length = isr->isr_key_length;
 			memcpy(leafKey->key_data, record, leafKey->key_length);
+
+			if (creation.histogram)
+				creation.histogram->add(leafKey->key_data, leafKey->key_length, sameLeading);
 
 			if (leafLevel->newAreaPointer < pointer)
 			{
@@ -8482,4 +8668,227 @@ void update_selectivity(index_root_page* root, MetaId id, const SelectivityList&
 	irtd* key_descriptor = (irtd*) ((UCHAR*) root + irt_desc->irt_desc);
 	for (int i = 0; i < idx_count; i++, key_descriptor++)
 		key_descriptor->irtd_selectivity = selectivity[i];
+}
+
+
+static ULONG& get_histogram_page(index_root_page* root, const index_root_page::irt_repeat* slot)
+{
+/**************************************
+ *
+ *	g e t _ h i s t o g r a m _ p a g e
+ *
+ **************************************
+ *
+ * Functional description
+ *	Return reference to the place where the number of histogram page is stored.
+ *	It is a descriptor of the leading segment, zero means there is no histogram.
+ *
+ **************************************/
+	const auto key_descriptor = (irtd*) ((UCHAR*) root + slot->irt_desc);
+	return key_descriptor->irtd_histogram;
+}
+
+
+static bool check_histogram_page(const index_histogram_page* page, MetaId relationId)
+{
+	return page->hst_header.pag_type == pag_histogram && page->hst_relation == relationId;
+}
+
+
+static void fill_histogram(index_histogram_page* page, const HistogramOwner& owner,
+	const HistogramBuilder& histogram, ULONG pageSize)
+{
+	page->hst_relation = owner.relationId;
+	page->hst_index = owner.indexId;
+	page->hst_field = owner.field;
+	page->hst_itype = owner.itype;
+	page->hst_flags = owner.flags;
+	page->hst_keys = owner.keys;
+	histogram.store(page, pageSize);
+}
+
+
+static void delete_histogram(thread_db* tdbb, MetaId relationId, PageNumber number, PageNumber prior)
+{
+/**************************************
+ *
+ *	d e l e t e _ h i s t o g r a m
+ *
+ **************************************
+ *
+ * Functional description
+ *	Release histogram page, there are no references to it already.
+ *
+ **************************************/
+	WIN window(number);
+	const auto page = (index_histogram_page*) CCH_FETCH(tdbb, &window, LCK_write, pag_undefined);
+
+	// The same defence against a damaged pointer as in delete_tree()
+	const bool valid = check_histogram_page(page, relationId);
+	CCH_RELEASE(tdbb, &window);
+
+	if (valid)
+		PAG_release_page(tdbb, number, prior);
+}
+
+
+static ULONG create_histogram(thread_db* tdbb, ULONG pageSpaceId, const HistogramOwner& owner,
+	const HistogramBuilder& histogram)
+{
+/**************************************
+ *
+ *	c r e a t e _ h i s t o g r a m
+ *
+ **************************************
+ *
+ * Functional description
+ *	Store collected histogram on the newly allocated page. Return number of the page,
+ *	caller should put it on the index root page. Return zero if index is (almost) empty.
+ *
+ *	Index root page must not be fetched by the caller, otherwise a deadlock is possible: allocation needs
+ *	the page inventory page (PIP), while another thread releasing pages of a dropped index keeps the PIP
+ *	and waits for the index root page to write it first (see precedence in PAG_release_pages).
+ *
+ *	If server crashes before the reference to the page is written then the page is just lost,
+ *	as any other page allocated by the not completed operation. gfix can recover it.
+ *
+ **************************************/
+
+	// Don't waste a page for empty indices
+	if (histogram.isEmpty())
+		return 0;
+
+	WIN window(pageSpaceId, 0);
+	const auto page = (index_histogram_page*) DPM_allocate(tdbb, &window);
+	page->hst_header.pag_type = pag_histogram;
+	fill_histogram(page, owner, histogram, tdbb->getDatabase()->dbb_page_size);
+
+	const ULONG number = window.win_page.getPageNum();
+	CCH_RELEASE(tdbb, &window);
+
+	return number;
+}
+
+
+static ULONG create_histogram(thread_db* tdbb, PageNumber tree, const HistogramOwner& owner,
+	const HistogramBuilder& histogram)
+{
+/**************************************
+ *
+ *	c r e a t e _ h i s t o g r a m
+ *
+ **************************************
+ *
+ * Functional description
+ *	The same for the index tree that was just loaded but is not referenced by anyone yet.
+ *	If the page can not be allocated (e.g. disk is full) then release the tree as fast_load() does
+ *	for its own errors, otherwise all its pages would be lost.
+ *
+ **************************************/
+	try
+	{
+		return create_histogram(tdbb, tree.getPageSpaceID(), owner, histogram);
+	}
+	catch (const Exception&)
+	{
+		delete_tree(tdbb, owner.relationId, owner.indexId, tree, PageNumber(tree.getPageSpaceID(), 0));
+		throw;
+	}
+}
+
+
+static bool update_histogram(thread_db* tdbb, PageNumber number, const HistogramOwner& owner,
+	const HistogramBuilder& histogram)
+{
+/**************************************
+ *
+ *	u p d a t e _ h i s t o g r a m
+ *
+ **************************************
+ *
+ * Functional description
+ *	Replace histogram on the existing page. Index root page must be fetched for write by the caller,
+ *	it guarantees that the page is not released meanwhile: everyone gets to it through the root page.
+ *
+ *	Page is updated even if there is nothing to store, otherwise the outdated histogram
+ *	would be used after the most of records were deleted.
+ *
+ *	Return false if the reference is damaged. That page must not be touched, caller should create
+ *	another one. Thus SET STATISTICS also repairs the histogram.
+ *
+ **************************************/
+	WIN window(number);
+	const auto page = (index_histogram_page*) CCH_FETCH(tdbb, &window, LCK_write, pag_undefined);
+	const bool valid = check_histogram_page(page, owner.relationId);
+
+	if (valid)
+	{
+		CCH_MARK(tdbb, &window);
+		fill_histogram(page, owner, histogram, tdbb->getDatabase()->dbb_page_size);
+	}
+
+	CCH_RELEASE(tdbb, &window);
+	return valid;
+}
+
+
+bool BTR_load_histogram(thread_db* tdbb, jrd_rel* relation, const index_desc* idx, Histogram& histogram)
+{
+/**************************************
+ *
+ *	B T R _ l o a d _ h i s t o g r a m
+ *
+ **************************************
+ *
+ * Functional description
+ *	Load histogram for the optimizer. Return false if it is missing or not usable.
+ *
+ *	Page number in the index descriptor could be out of date as the root page was already released:
+ *	histogram page could be freed and reused for something else. Thus the root page is read again
+ *	and the histogram page is fetched by hand-off, i.e. before the root page is released.
+ *	BTR_delete_index() needs an exclusive access to the root page to remove the reference,
+ *	so the page can not disappear meanwhile.
+ *
+ **************************************/
+	SET_TDBB(tdbb);
+
+	const auto rootPage = relation->getIndexRootPage(tdbb);
+	if (!rootPage)
+		return false;
+
+	WIN window(rootPage.value());
+	const auto root = (index_root_page*) BTR_fetch_root(FB_FUNCTION, tdbb, &window);
+
+	if (idx->idx_id < root->irt_count)
+	{
+		// Use the same slot as BTR_description() does: until the transaction moving the index to another
+		// tablespace is committed, other transactions work with the old index described by the back slot
+		const auto indexRpt = getIndexSlot(tdbb, root, idx->idx_id);
+		const auto indexRoot = indexRpt->getRootPage();
+
+		const HistogramOwner owner(relation->getId(), idx);
+
+		if (indexRoot && HistogramOwner(root, indexRpt, idx->idx_id) == owner &&
+			indexRoot.value().getPageSpaceID() == idx->idx_pg_space_id)
+		{
+			if (const auto number = get_histogram_page(root, indexRpt))
+			{
+				const auto page = (index_histogram_page*) CCH_HANDOFF(tdbb, &window,
+					PageNumber(idx->idx_pg_space_id, number), LCK_read, pag_undefined);
+
+				// Wrong page type is not an error here: query can be executed without the histogram
+				const bool loaded = check_histogram_page(page, relation->getId()) &&
+					page->hst_field == owner.field && page->hst_itype == owner.itype &&
+					page->hst_flags == owner.flags && page->hst_keys == owner.keys &&
+					histogram.load(page, tdbb->getDatabase()->dbb_page_size,
+						idx->idx_rpt[0].idx_itype, idx->idx_count, idx->idx_flags & idx_descending);
+
+				CCH_RELEASE(tdbb, &window);
+				return loaded;
+			}
+		}
+	}
+
+	CCH_RELEASE(tdbb, &window);
+	return false;
 }

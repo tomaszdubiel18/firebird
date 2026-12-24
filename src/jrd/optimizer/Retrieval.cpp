@@ -370,7 +370,7 @@ InversionCandidate* Retrieval::getInversion()
 	}
 
 	const auto streamCardinality = csb->csb_rpt[stream].csb_cardinality;
-	invCandidate->applyFilters(streamCardinality);
+	invCandidate->applyFilters(optimizer, streamCardinality);
 
 	// Double check whether navigational walk is preferrable to the external sort
 	if (navigationCandidate)
@@ -936,7 +936,7 @@ bool Retrieval::checkIndexCondition(index_desc& idx, BooleanList& matches) const
 			}
 		}
 
-		idx.idx_fraction *= optimizer->getSelectivity(boolean);
+		idx.idx_fraction *= optimizer->getSelectivity(boolean, stream);
 	}
 
 	return (matches.getCount() >= conjunctCount);
@@ -998,6 +998,10 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 			bool unique = false;
 			unsigned listCount = 0;
 			auto maxSelectivity = scratch.selectivity;
+			std::optional<double> leadingSelectivity;
+			double leadingScan = 0;
+			bool leadingRange = false;
+			unsigned leadingCount = 1;
 
 			for (unsigned j = 0; j < scratch.segments.getCount(); j++)
 			{
@@ -1052,7 +1056,19 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 					fb_assert(list);
 
 					listCount = list->getCount();
+
+					if (!j)
+						leadingCount = MAX(listCount, 1);
+
 					maxSelectivity = scratch.selectivity;
+				}
+
+				// Try to use the histogram, it describes the leading segment only.
+				// Result is applied below, after all segments are processed as usually.
+				if (!j)
+				{
+					leadingSelectivity = optimizer->getHistogramSelectivity(idx, stream, segment,
+						scratch.usePartialKey && scanType != segmentScanStarting, &leadingScan);
 				}
 
 				// Check if this is the last usable segment
@@ -1104,6 +1120,8 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 				{
 					if (scanType != segmentScanNone)
 					{
+						leadingRange = !j;
+
 						// This is our last segment that we can use,
 						// estimate the selectivity
 						double factor = 1;
@@ -1144,7 +1162,33 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 						// It should be better than the previous segment but worse
 						// than a full match.
 						const double diffSelectivity = scratch.selectivity - selectivity;
-						selectivity += (diffSelectivity * factor);
+
+						// Range of the following segment, e.g. index (TYPE, DATE) and condition
+						// "TYPE = 1 AND DATE >= ...". This index has no histogram for it, but if there is
+						// another index starting with this field then its histogram gives the real part
+						// of the rows matched by the prior segments.
+						std::optional<double> rangeSelectivity;
+
+						if (j && !(idx->idx_flags & idx_expression) &&
+							(scanType == segmentScanBetween || scanType == segmentScanLess ||
+							 scanType == segmentScanGreater || scanType == segmentScanStarting))
+						{
+							IndexScratchSegment range(getPool(), segment);
+							range.scale = segment.scale;
+
+							// Flags are swapped for this index, return them to the logical order
+							if (idx->idx_flags & idx_descending)
+								std::swap(range.excludeLower, range.excludeUpper);
+
+							rangeSelectivity = optimizer->getHistogramSelectivity(stream,
+								idx->idx_rpt[j].idx_field, range);
+						}
+
+						if (rangeSelectivity.has_value())
+							selectivity = scratch.selectivity * rangeSelectivity.value();
+						else
+							selectivity += (diffSelectivity * factor);
+
 						fb_assert(selectivity <= scratch.selectivity);
 						scratch.selectivity = selectivity;
 
@@ -1156,13 +1200,48 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 				}
 			}
 
+			// Correct the calculated selectivity if the value of the leading segment is known.
+			// Unique match returns at most one row, there is nothing to improve.
+			//
+			// Without it the index was considered equally good for a value stored in 99% of rows
+			// and for a value stored in 0.01% of rows.
+			if (leadingSelectivity.has_value() && !unique)
+			{
+				// List is estimated as a whole, but the code below expects selectivity of a single item
+				const double selectivity = leadingSelectivity.value() / leadingCount;
+
+				if (leadingRange)
+				{
+					// Nothing but the leading segment is matched
+					scratch.selectivity = selectivity;
+				}
+				else
+				{
+					// Every value of the leading segment is assumed to have the same distribution
+					// of the following segments, thus scale the average selectivity of the match
+					const double average = idx->idx_rpt[0].idx_selectivity;
+
+					if (average > 0)
+						scratch.selectivity *= selectivity / average;
+
+					scratch.selectivity = MIN(scratch.selectivity, selectivity);
+				}
+
+				scratch.selectivity = MIN(MAX(scratch.selectivity, minSelectivity), MAXIMUM_SELECTIVITY);
+			}
+			else
+				leadingRange = false;
+
 			if (scratch.scopeCandidate)
 			{
 				double selectivity = scratch.selectivity;
 				fb_assert(selectivity);
 
 				// Calculate the cost (only index pages) for this index
-				auto cost = DEFAULT_INDEX_COST + selectivity * scratch.cardinality;
+				// If the bound is a frequent value and it is excluded ("> value") then all its duplicates
+				// are read and skipped by the scan. They are not in the result but they do cost.
+				const double scanSelectivity = leadingRange ? MAX(selectivity, leadingScan) : selectivity;
+				auto cost = DEFAULT_INDEX_COST + scanSelectivity * scratch.cardinality;
 
 				if (listCount)
 				{

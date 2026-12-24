@@ -1070,6 +1070,9 @@ int gstat(Firebird::UtilSvc* uSvc)
 				data.log(p->pag_flags);
 				break;
 			case pag_index:
+			case pag_histogram:
+				// Histogram contains parts of index keys, so it must be encrypted as any index page.
+				// Otherwise it would be counted as "other" page and reported as a problem.
 				index.log(p->pag_flags);
 				break;
 			case pag_blob:

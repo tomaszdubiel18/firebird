@@ -61,6 +61,7 @@ bool	BTR_next_index(Jrd::thread_db*, Jrd::jrd_rel*, Jrd::jrd_tra*, Jrd::index_de
 void	BTR_remove(Jrd::thread_db*, Jrd::win*, Jrd::index_insertion*);
 void	BTR_reserve_slot(Jrd::thread_db*, Jrd::IndexCreation&);
 void	BTR_selectivity(Jrd::thread_db*, Jrd::jrd_rel*, MetaId, Jrd::SelectivityList&);
+bool	BTR_load_histogram(Jrd::thread_db*, Jrd::jrd_rel*, const Jrd::index_desc*, Jrd::Histogram&);
 bool	BTR_types_comparable(const dsc& target, const dsc& source);
 void	BTR_copy_index(Jrd::thread_db*, Jrd::jrd_rel*, MetaId, ULONG);
 Ods::index_root_page* BTR_fetch_root_for_update(const char* from, Jrd::thread_db* tdbb, Jrd::win* window);

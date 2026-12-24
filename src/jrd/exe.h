@@ -58,6 +58,7 @@
 #include "../dsql/Visitors.h"
 
 #include "../jrd/Resources.h"
+#include "../jrd/Histogram.h"
 
 // This macro enables DSQL tracing code
 //#define CMP_DEBUG
@@ -583,6 +584,7 @@ public:
 	Firebird::Array<Dependency>	csb_dependencies;	// objects that this statement depends upon
 	Firebird::Array<const Select*> csb_fors;	// select expressions
 	Firebird::Array<const DeclareLocalTableNode*> csb_localTables;	// local tables
+	Firebird::AutoPtr<HistogramCache> csb_histograms;	// index histograms used by the optimizer
 	Firebird::Array<ULONG*> csb_invariants;		// stack of pointer to nodes invariant offsets
 	Firebird::Array<ExprNode*> csb_current_nodes;	// RseNode's and other invariant
 												// candidates within whose scope we are
